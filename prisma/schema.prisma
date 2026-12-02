@@ -1,0 +1,185 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+model User {
+  id           String   @id @default(cuid())
+  nickname     String   @unique
+  passwordHash String
+  role         Role     @default(USER)
+  /// 残高キャッシュ。PointLedger.amount の合計と常に一致させる（grantPoints 経由でのみ更新）
+  balance      Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  sessions  Session[]
+  ledger    PointLedger[]
+  bets      Bet[]
+  exchanges ExchangeRequest[]
+  plays     GamePlay[]
+}
+
+model Session {
+  /// トークンの SHA-256 ハッシュ（生トークンは Cookie にのみ存在）
+  id        String   @id
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// すべてのポイント増減の記録。source は src/server/points.ts の PointSource を参照
+model PointLedger {
+  id             String   @id @default(cuid())
+  userId         String
+  amount         Int
+  balanceAfter   Int
+  source         String
+  reason         String
+  meta           Json?
+  /// 二重付与防止キー（例: payout:<betId>, login_bonus:<userId>:<JST日付>）
+  idempotencyKey String?  @unique
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([userId, source, createdAt])
+}
+
+enum PredictionStatus {
+  DRAFT
+  OPEN
+  RESOLVED
+  CANCELLED
+}
+
+model Prediction {
+  id               String             @id @default(cuid())
+  title            String
+  description      String             @default("")
+  status           PredictionStatus   @default(DRAFT)
+  closesAt         DateTime
+  resolvedOptionId String?
+  resolvedAt       DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  options          PredictionOption[]
+  bets             Bet[]
+
+  @@index([status, closesAt])
+}
+
+model PredictionOption {
+  id           String     @id @default(cuid())
+  predictionId String
+  label        String
+  /// オッズ×100 の整数（2.50倍 = 250）。賭け金込みの倍率
+  oddsBp       Int
+  sortOrder    Int        @default(0)
+  prediction   Prediction @relation(fields: [predictionId], references: [id], onDelete: Cascade)
+  bets         Bet[]
+
+  @@index([predictionId])
+}
+
+enum BetStatus {
+  PENDING
+  WON
+  LOST
+  REFUNDED
+}
+
+model Bet {
+  id           String           @id @default(cuid())
+  userId       String
+  predictionId String
+  optionId     String
+  amount       Int
+  /// 投票時点のオッズ（配当計算はこちらを使う）
+  oddsBp       Int
+  status       BetStatus        @default(PENDING)
+  payout       Int?
+  createdAt    DateTime         @default(now())
+  user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prediction   Prediction       @relation(fields: [predictionId], references: [id], onDelete: Cascade)
+  option       PredictionOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+
+  /// 1人1予想につき1票（変更・取消不可）
+  @@unique([userId, predictionId])
+  @@index([predictionId])
+}
+
+model Prize {
+  id          String            @id @default(cuid())
+  name        String
+  description String            @default("")
+  cost        Int
+  /// null = 在庫無制限
+  stock       Int?
+  /// 論理削除（交換申請の履歴を残すため）
+  deletedAt   DateTime?
+  createdAt   DateTime          @default(now())
+  requests    ExchangeRequest[]
+}
+
+enum ExchangeStatus {
+  PENDING
+  DONE
+  REJECTED
+}
+
+model ExchangeRequest {
+  id          String         @id @default(cuid())
+  userId      String
+  prizeId     String
+  cost        Int
+  status      ExchangeStatus @default(PENDING)
+  note        String?
+  createdAt   DateTime       @default(now())
+  processedAt DateTime?
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prize       Prize          @relation(fields: [prizeId], references: [id])
+
+  @@index([status, createdAt])
+}
+
+enum PlayStatus {
+  STARTED
+  FINISHED
+  REJECTED
+}
+
+/// ミニゲームのプレイ記録。gameId は src/games/registry.ts のキー
+model GamePlay {
+  id         String     @id @default(cuid())
+  userId     String
+  gameId     String
+  status     PlayStatus @default(STARTED)
+  startedAt  DateTime   @default(now())
+  finishedAt DateTime?
+  score      Int?
+  reward     Int?
+  note       String?
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([gameId, userId, score])
+  @@index([userId, startedAt])
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
